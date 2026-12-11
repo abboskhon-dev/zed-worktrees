@@ -1993,6 +1993,17 @@ impl Terminal {
         cx.emit(Event::Wakeup);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn write_raw_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        let mut term = self.term.lock();
+        self.output_processor
+            .get_or_insert_with(OutputParser::new)
+            .advance(&mut term, bytes);
+        drop(term);
+        self.detect_init_command_startup_marker();
+        cx.emit(Event::Wakeup);
+    }
+
     /// Replaces all display-only output while retaining the terminal entity and its dimensions.
     pub fn replace_display_output(&mut self, bytes: &[u8], cx: &mut Context<Self>) -> Result<()> {
         if !matches!(self.terminal_type, TerminalType::DisplayOnly) || self.subprocess.is_some() {

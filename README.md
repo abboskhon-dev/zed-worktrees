@@ -4,7 +4,7 @@
 # Zed Worktrees
 
 A Zed fork for reviewing agent work across multiple projects and Git worktrees in one window.
-Based on upstream Zed `v1.26.2`.
+Based on upstream Zed `v1.32.0`.
 
 ## What this fork adds
 

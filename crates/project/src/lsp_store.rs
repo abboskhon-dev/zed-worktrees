@@ -13275,7 +13275,10 @@ impl LspStore {
             .filter(|(seed, state)| {
                 seed.worktree_id == worktree_id
                     && !servers_with_open_buffers.contains(&state.id)
-                    && local.running_language_server_for_id(state.id).is_some()
+                    && matches!(
+                        local.language_servers.get(&state.id),
+                        Some(LanguageServerState::Running { .. })
+                    )
             })
             .map(|(_, state)| LanguageServerSelector::Id(state.id))
             .collect::<HashSet<_>>();

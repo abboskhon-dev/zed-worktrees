@@ -3196,7 +3196,7 @@ mod tests {
         panel.update_in(cx, |panel, window, cx| {
             panel
                 .center
-                .split(&original_pane, &new_pane, SplitDirection::Right, cx);
+                .split(&original_pane, &new_pane, SplitDirection::Right);
             window.focus(&new_pane.focus_handle(cx), cx);
             cx.notify();
         });
