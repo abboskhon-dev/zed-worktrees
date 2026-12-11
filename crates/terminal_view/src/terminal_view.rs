@@ -109,6 +109,14 @@ fn compact_terminal_title(title: &str, command: Option<&str>) -> String {
     }
 }
 
+// Claude Code prefixes its terminal title with a status glyph such as `✳` or a spinner.
+fn claude_session_title(terminal_title: &str) -> Option<&str> {
+    let title = terminal_title
+        .trim_start_matches(|character: char| !character.is_alphanumeric())
+        .trim_end();
+    (!title.is_empty()).then_some(title)
+}
+
 /// Sends the specified text directly to the terminal.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema, PartialEq, Action)]
 #[action(namespace = terminal)]
@@ -1383,7 +1391,10 @@ fn subscribe_for_terminal_events(
                         cx,
                     ),
                 },
-                Event::BreadcrumbsChanged => cx.emit(ItemEvent::UpdateBreadcrumbs),
+                Event::BreadcrumbsChanged => {
+                    cx.emit(ItemEvent::UpdateBreadcrumbs);
+                    cx.emit(ItemEvent::UpdateTab);
+                }
                 Event::CloseTerminal => cx.emit(ItemEvent::CloseItem),
                 Event::SelectionsChanged => {
                     window.invalidate_character_coordinates();
@@ -1637,7 +1648,13 @@ impl TerminalView {
             && terminal.task().is_none()
         {
             let command = terminal.foreground_process_command_name();
-            compact_terminal_title(&terminal.title(false), command.as_deref())
+            let title = compact_terminal_title(&terminal.title(false), command.as_deref());
+            if title == "claude"
+                && let Some(session_title) = claude_session_title(&terminal.breadcrumb_text)
+            {
+                return session_title.to_string();
+            }
+            title
         } else {
             terminal.title(true)
         }
@@ -2443,6 +2460,19 @@ mod tests {
             ),
         ] {
             assert_eq!(compact_terminal_title(title, command), expected);
+        }
+    }
+
+    #[test]
+    fn claude_session_titles_drop_the_status_glyph() {
+        for (terminal_title, expected) in [
+            ("✳ Fix login redirect", Some("Fix login redirect")),
+            ("⠐ Fix login redirect ", Some("Fix login redirect")),
+            ("Claude Code", Some("Claude Code")),
+            ("✳ ", None),
+            ("", None),
+        ] {
+            assert_eq!(claude_session_title(terminal_title), expected);
         }
     }
 

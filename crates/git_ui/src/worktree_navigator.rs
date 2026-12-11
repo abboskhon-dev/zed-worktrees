@@ -78,6 +78,7 @@ struct SerializedNavigator {
     hidden_worktrees: BTreeSet<PathBuf>,
     hidden_projects: BTreeSet<NavigatorProjectId>,
     collapsed_projects: BTreeSet<NavigatorProjectId>,
+    open_workspaces: Vec<Vec<PathBuf>>,
 }
 
 struct WorktreeRow {
@@ -143,6 +144,8 @@ pub struct WorktreeNavigator {
     hidden_worktrees: BTreeSet<PathBuf>,
     hidden_projects: BTreeSet<NavigatorProjectId>,
     collapsed_projects: BTreeSet<NavigatorProjectId>,
+    open_workspaces: Vec<Vec<PathBuf>>,
+    restoring_workspaces: Vec<Vec<PathBuf>>,
     error: Option<String>,
     refresh_task: Option<Task<()>>,
     open_tasks: Vec<Task<()>>,
@@ -221,6 +224,8 @@ impl WorktreeNavigator {
             hidden_worktrees: BTreeSet::default(),
             hidden_projects: BTreeSet::default(),
             collapsed_projects: BTreeSet::default(),
+            open_workspaces: Vec::new(),
+            restoring_workspaces: Vec::new(),
             error: None,
             refresh_task: None,
             open_tasks: Vec::new(),
@@ -239,6 +244,7 @@ impl WorktreeNavigator {
         let Some(multi_workspace) = self.multi_workspace.upgrade() else {
             return;
         };
+        self.sync_open_workspaces(&multi_workspace, cx);
         let groups = multi_workspace.read(cx).project_groups(cx);
         let mut projects: Vec<ProjectEntry> = Vec::new();
         let mut observed_stores = HashSet::default();
@@ -315,7 +321,7 @@ impl WorktreeNavigator {
                         .as_ref()
                         .map(|commit| commit.sha.clone())
                         .unwrap_or_default(),
-                    is_main: snapshot.is_main_worktree(),
+                    is_main: !snapshot.is_linked_worktree(),
                     is_bare: false,
                 });
             }
@@ -657,6 +663,103 @@ impl WorktreeNavigator {
             }
         }
         requests
+    }
+
+    fn sync_open_workspaces(
+        &mut self,
+        multi_workspace: &Entity<MultiWorkspace>,
+        cx: &mut Context<Self>,
+    ) {
+        let open_workspaces = multi_workspace
+            .read(cx)
+            .workspaces()
+            .filter_map(|workspace| {
+                let workspace = workspace.read(cx);
+                if !workspace.project().read(cx).is_local() {
+                    return None;
+                }
+                let paths = workspace
+                    .root_paths(cx)
+                    .iter()
+                    .map(|path| path.to_path_buf())
+                    .collect::<Vec<_>>();
+                (!paths.is_empty()).then_some(paths)
+            })
+            .collect::<Vec<_>>();
+        if open_workspaces != self.open_workspaces {
+            self.open_workspaces = open_workspaces;
+            cx.emit(SidebarEvent::SerializeNeeded);
+        }
+    }
+
+    fn restore_open_workspaces(
+        &mut self,
+        workspaces: Vec<Vec<PathBuf>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if workspaces.is_empty() {
+            return;
+        }
+        self.restoring_workspaces = workspaces.clone();
+        let multi_workspace = self.multi_workspace.clone();
+        let window_handle = window.window_handle().downcast::<MultiWorkspace>();
+        self.open_tasks
+            .push(cx.spawn_in(window, async move |this, cx| {
+                for paths in workspaces {
+                    let result = async {
+                        let (existing, app_state) =
+                            multi_workspace.update(cx, |multi_workspace, cx| {
+                                (
+                                    multi_workspace.workspace_for_paths(
+                                        &PathList::new(&paths),
+                                        None,
+                                        cx,
+                                    ),
+                                    multi_workspace.workspace().read(cx).app_state().clone(),
+                                )
+                            })?;
+                        if existing.is_some() {
+                            return Ok(());
+                        }
+                        for path in &paths {
+                            let metadata =
+                                app_state.fs.metadata(path).await?.with_context(|| {
+                                    format!("Worktree no longer exists: {}", path.display())
+                                })?;
+                            ensure!(
+                                metadata.is_dir,
+                                "Not a project directory: {}",
+                                path.display()
+                            );
+                        }
+                        cx.update(|_, cx| {
+                            Workspace::new_local(
+                                paths.clone(),
+                                app_state,
+                                window_handle,
+                                None,
+                                None,
+                                OpenMode::Add,
+                                cx,
+                            )
+                        })?
+                        .await?;
+                        anyhow::Ok(())
+                    }
+                    .await;
+                    if let Err(error) = result {
+                        log::error!("Failed to reopen workspace {paths:?}: {error:#}");
+                    }
+                    this.update(cx, |this, _| {
+                        this.restoring_workspaces
+                            .retain(|restoring| restoring != &paths);
+                    })
+                    .ok();
+                }
+                this.update_in(cx, |this, window, cx| this.refresh(window, cx))
+                    .ok();
+            }));
     }
 
     fn state_changed(&self, cx: &mut Context<Self>) {
@@ -1300,6 +1403,13 @@ impl Sidebar for WorktreeNavigator {
         false
     }
     fn serialized_state(&self, _: &App) -> Option<String> {
+        // Workspaces still reopening at startup must survive a save made before they finish.
+        let mut open_workspaces = self.open_workspaces.clone();
+        for paths in &self.restoring_workspaces {
+            if !open_workspaces.contains(paths) {
+                open_workspaces.push(paths.clone());
+            }
+        }
         serde_json::to_string(&SerializedNavigator {
             width: Some(self.width.into()),
             pinned_worktrees: self.pinned_worktrees.clone(),
@@ -1308,10 +1418,16 @@ impl Sidebar for WorktreeNavigator {
             hidden_worktrees: self.hidden_worktrees.clone(),
             hidden_projects: self.hidden_projects.clone(),
             collapsed_projects: self.collapsed_projects.clone(),
+            open_workspaces,
         })
         .log_err()
     }
-    fn restore_serialized_state(&mut self, state: &str, _: &mut Window, cx: &mut Context<Self>) {
+    fn restore_serialized_state(
+        &mut self,
+        state: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(state) = serde_json::from_str::<SerializedNavigator>(state).log_err() {
             self.pinned_worktrees = state.pinned_worktrees;
             self.worktree_order = state.worktree_order;
@@ -1321,6 +1437,7 @@ impl Sidebar for WorktreeNavigator {
             self.hidden_projects = state.hidden_projects;
             self.collapsed_projects = state.collapsed_projects;
             self.set_width(state.width.map(px), cx);
+            self.restore_open_workspaces(state.open_workspaces, window, cx);
         }
     }
 }
@@ -2820,6 +2937,60 @@ mod tests {
             assert_eq!(
                 loaded.read(cx).project_group_key(cx),
                 workspace_a.read(cx).project_group_key(cx)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn open_worktrees_reopen_in_the_background_after_restoration(cx: &mut TestAppContext) {
+        let (_fs, multi_workspace, navigator, workspace_a, workspace_b, mut cx) = setup(cx).await;
+        let (_repository, linked_path) = create_linked_worktree(&workspace_a, &mut cx).await;
+        let state =
+            navigator.read_with(&cx, |navigator, cx| navigator.serialized_state(cx).unwrap());
+        let mut state = serde_json::from_str::<SerializedNavigator>(&state).unwrap();
+        assert!(
+            state
+                .open_workspaces
+                .contains(&vec![PathBuf::from(path!("/project-a"))])
+        );
+        assert!(
+            state
+                .open_workspaces
+                .contains(&vec![PathBuf::from(path!("/project-b"))])
+        );
+        state
+            .open_workspaces
+            .push(vec![PathBuf::from(path!("/missing"))]);
+        state.open_workspaces.push(vec![linked_path.clone()]);
+        let state = serde_json::to_string(&state).unwrap();
+
+        let restored = cx.update(|window, cx| {
+            cx.new(|cx| WorktreeNavigator::new(multi_workspace.clone(), window, cx))
+        });
+        restored.update_in(&mut cx, |navigator, window, cx| {
+            navigator.restore_serialized_state(&state, window, cx)
+        });
+        cx.run_until_parked();
+
+        restored.read_with(&cx, |navigator, _| {
+            assert!(navigator.restoring_workspaces.is_empty());
+            assert!(
+                navigator
+                    .open_workspaces
+                    .contains(&vec![linked_path.clone()])
+            );
+        });
+        multi_workspace.read_with(&cx, |multi_workspace, cx| {
+            assert_eq!(multi_workspace.workspace(), &workspace_b);
+            assert_eq!(multi_workspace.workspaces().count(), 3);
+            assert!(
+                multi_workspace
+                    .workspace_for_paths(
+                        &PathList::new(std::slice::from_ref(&linked_path)),
+                        None,
+                        cx
+                    )
+                    .is_some()
             );
         });
     }

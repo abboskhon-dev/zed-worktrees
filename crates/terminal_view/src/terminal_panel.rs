@@ -431,6 +431,7 @@ impl TerminalPanel {
                     .on_click(cx.listener(|panel, event: &gpui::ClickEvent, _, cx| {
                         if event.click_count() == 2 {
                             panel.terminal_tabs_width = px(200.);
+                            panel.serialize(cx);
                             cx.notify();
                         }
                         cx.stop_propagation();
@@ -537,6 +538,12 @@ impl TerminalPanel {
                 .log_err()
                 .flatten()
         {
+            if let Some(width) = serialized_panel.terminal_tabs_width {
+                terminal_panel.update(cx, |panel, cx| {
+                    panel.terminal_tabs_width = px(width).max(px(80.));
+                    cx.notify();
+                })?;
+            }
             let started_at = std::time::Instant::now();
             let deserialized = workspace
                 .update_in(cx, |workspace, window, cx| {
@@ -1286,12 +1293,15 @@ impl TerminalPanel {
                 .timer(Duration::from_millis(50))
                 .await;
             let terminal_panel = terminal_panel.upgrade()?;
-            let items = terminal_panel.update(cx, |terminal_panel, cx| {
-                SerializedItems::WithSplits(serialize_pane_group(
-                    &terminal_panel.center,
-                    &terminal_panel.active_pane,
-                    cx,
-                ))
+            let (items, terminal_tabs_width) = terminal_panel.update(cx, |terminal_panel, cx| {
+                (
+                    SerializedItems::WithSplits(serialize_pane_group(
+                        &terminal_panel.center,
+                        &terminal_panel.active_pane,
+                        cx,
+                    )),
+                    f32::from(terminal_panel.terminal_tabs_width),
+                )
             });
             cx.background_spawn(
                 async move {
@@ -1300,6 +1310,7 @@ impl TerminalPanel {
                         serde_json::to_string(&SerializedTerminalPanel {
                             items,
                             active_item_id: None,
+                            terminal_tabs_width: Some(terminal_tabs_width),
                         })?,
                     )
                     .await?;
@@ -1721,6 +1732,7 @@ impl Render for TerminalPanel {
                     let maximum_width = (event.bounds.size.width / 2.).max(px(80.));
                     panel.terminal_tabs_width = (event.bounds.right() - event.event.position.x)
                         .clamp(px(80.), maximum_width);
+                    panel.serialize(cx);
                     cx.notify();
                 }
             },
@@ -2601,6 +2613,7 @@ mod tests {
                     SerializedTerminalPanel {
                         items: SerializedItems::NoSplits(vec![12345]),
                         active_item_id: Some(12345),
+                        terminal_tabs_width: None,
                     },
                     terminal_panel.downgrade(),
                     window,
@@ -2678,6 +2691,7 @@ mod tests {
                             },
                         )),
                         active_item_id: None,
+                        terminal_tabs_width: None,
                     },
                     terminal_panel.downgrade(),
                     window,
@@ -3411,10 +3425,28 @@ mod tests {
             gpui::MouseButton::Left,
             Modifiers::default(),
         );
+        cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
-        panel.read_with(cx, |panel, _| {
-            assert!(panel.terminal_tabs_width > bounds.size.width)
+        let width = panel.read_with(cx, |panel, _| {
+            assert!(panel.terminal_tabs_width > bounds.size.width);
+            f32::from(panel.terminal_tabs_width)
         });
+        let serialization_key = panel
+            .read_with(cx, |panel, cx| {
+                panel
+                    .workspace
+                    .read_with(cx, |workspace, _| TerminalPanel::serialization_key(workspace))
+            })
+            .expect("workspace should exist")
+            .expect("workspace should have a serialization key");
+        let saved = cx
+            .update(|_, cx| KeyValueStore::global(cx))
+            .read_kvp(&serialization_key)
+            .expect("terminal panel state should be readable")
+            .expect("terminal panel state should be saved");
+        let saved = serde_json::from_str::<SerializedTerminalPanel>(&saved)
+            .expect("terminal panel state should parse");
+        assert_eq!(saved.terminal_tabs_width, Some(width));
     }
 
     #[gpui::test]
