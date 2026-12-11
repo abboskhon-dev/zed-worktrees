@@ -431,13 +431,25 @@ impl StickyHeaders {
     ) {
         let line_height = layout.position_map.line_height;
 
-        for line in self.lines.iter_mut().rev() {
-            window.paint_layer(
-                Bounds::new(
-                    layout.gutter_hitbox.origin + point(Pixels::ZERO, line.offset),
-                    size(line.hitbox.size.width, line_height),
+        let origin = layout.gutter_hitbox.origin;
+        for index in (0..self.lines.len()).rev() {
+            let clip_top = self.lines[..index].last().map_or(origin.y, |previous| {
+                origin.y + previous.offset + line_height
+            });
+            let line = &mut self.lines[index];
+            let clip_bottom = origin.y + line.offset + line_height;
+            if clip_top >= clip_bottom {
+                continue;
+            }
+
+            let mask = ContentMask {
+                bounds: Bounds::new(
+                    point(origin.x, clip_top),
+                    size(line.hitbox.size.width, clip_bottom - clip_top),
                 ),
-                |window| {
+            };
+            window.with_content_mask(Some(mask), |window| {
+                window.paint_layer(|window| {
                     let gutter_bounds = Bounds::new(
                         layout.gutter_hitbox.origin + point(Pixels::ZERO, line.offset),
                         size(layout.gutter_hitbox.size.width, line_height),
@@ -466,8 +478,8 @@ impl StickyHeaders {
                         window,
                         cx,
                     );
-                },
-            );
+                })
+            });
 
             window.set_cursor_style(CursorStyle::IBeam, &line.hitbox);
         }
@@ -887,7 +899,7 @@ pub(crate) fn render_buffer_header(
                                                 move |editor, e: &ClickEvent, window, cx| {
                                                     editor.open_excerpts_common(
                                                         Some(jump_data.clone()),
-                                                        e.modifiers().secondary(),
+                                                        e.modifiers().secondary(cx),
                                                         window,
                                                         cx,
                                                     );
@@ -961,7 +973,7 @@ pub(crate) fn render_buffer_header(
                                                 move |editor, e: &ClickEvent, window, cx| {
                                                     editor.open_excerpts_common(
                                                         Some(jump_data.clone()),
-                                                        e.modifiers().secondary(),
+                                                        e.modifiers().secondary(cx),
                                                         window,
                                                         cx,
                                                     );
@@ -977,7 +989,7 @@ pub(crate) fn render_buffer_header(
                                 if e.modifiers().alt {
                                     editor.open_excerpts_common(
                                         Some(jump_data.clone()),
-                                        e.modifiers().secondary(),
+                                        e.modifiers().secondary(cx),
                                         window,
                                         cx,
                                     );
