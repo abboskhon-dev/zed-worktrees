@@ -3433,9 +3433,9 @@ mod tests {
         });
         let serialization_key = panel
             .read_with(cx, |panel, cx| {
-                panel
-                    .workspace
-                    .read_with(cx, |workspace, _| TerminalPanel::serialization_key(workspace))
+                panel.workspace.read_with(cx, |workspace, _| {
+                    TerminalPanel::serialization_key(workspace)
+                })
             })
             .expect("workspace should exist")
             .expect("workspace should have a serialization key");

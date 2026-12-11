@@ -109,6 +109,52 @@ fn compact_terminal_title(title: &str, command: Option<&str>) -> String {
     }
 }
 
+// Output bursts after `/rename` coalesce into one read of the session record.
+const CLAUDE_SESSION_READ_DELAY: Duration = Duration::from_millis(300);
+
+struct ClaudeSession {
+    pid: u32,
+    name: Option<String>,
+    read_pending: bool,
+    _read: Task<()>,
+}
+
+// Claude Code records each running session, including its `/rename` name, under its process id.
+fn claude_config_directory() -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| util::paths::home_dir().join(".claude"))
+}
+
+fn read_claude_session_name(config_directory: &Path, pid: u32) -> Option<String> {
+    #[derive(Deserialize)]
+    struct ClaudeSessionRecord {
+        name: Option<String>,
+    }
+
+    let path = config_directory
+        .join("sessions")
+        .join(format!("{pid}.json"));
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            log::debug!("Failed to read Claude session {}: {error}", path.display());
+            return None;
+        }
+    };
+    match serde_json::from_str::<ClaudeSessionRecord>(&contents) {
+        Ok(record) => record
+            .name
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty()),
+        Err(error) => {
+            log::debug!("Failed to parse Claude session {}: {error}", path.display());
+            None
+        }
+    }
+}
+
 // Claude Code prefixes its terminal title with a status glyph such as `✳` or a spinner.
 fn claude_session_title(terminal_title: &str) -> Option<&str> {
     let title = terminal_title
@@ -188,6 +234,7 @@ pub struct TerminalView {
     blinking_terminal_enabled: bool,
     needs_serialize: bool,
     custom_title: Option<String>,
+    claude_session: Option<ClaudeSession>,
     hover: Option<HoverTarget>,
     hover_tooltip_update: Task<()>,
     workspace_id: Option<WorkspaceId>,
@@ -340,6 +387,7 @@ impl TerminalView {
             scroll_handle,
             needs_serialize: false,
             custom_title: None,
+            claude_session: None,
             ime_state: None,
             self_handle: cx.entity().downgrade(),
             rename_editor: None,
@@ -1281,6 +1329,7 @@ fn subscribe_for_terminal_events(
                         cx.emit(ItemEvent::UpdateTab);
                     }
                     cx.emit(SearchEvent::MatchesInvalidated);
+                    terminal_view.refresh_claude_session(cx);
                 }
 
                 Event::OutputReplaced => {
@@ -1334,6 +1383,7 @@ fn subscribe_for_terminal_events(
                     previous_title = terminal.read(cx).title(false);
                     previous_task_status = terminal.read(cx).task().map(|task| task.status);
                     cx.emit(ItemEvent::UpdateTab);
+                    terminal_view.refresh_claude_session(cx);
                 }
 
                 Event::NewNavigationTarget(maybe_navigation_target) => {
@@ -1642,6 +1692,73 @@ impl Render for TerminalView {
 }
 
 impl TerminalView {
+    fn claude_process_id(&self, cx: &App) -> Option<u32> {
+        let terminal = self.terminal().read(cx);
+        if terminal.task().is_some() {
+            return None;
+        }
+        let command = terminal.foreground_process_command_name();
+        if compact_terminal_title(&terminal.title(false), command.as_deref()) != "claude" {
+            return None;
+        }
+        terminal.pid().map(|pid| pid.as_u32())
+    }
+
+    fn refresh_claude_session(&mut self, cx: &mut Context<Self>) {
+        let pid = self.claude_process_id(cx);
+        match self.claude_session.as_mut() {
+            Some(session) if Some(session.pid) == pid => {
+                if !session.read_pending {
+                    session.read_pending = true;
+                    session._read = Self::schedule_claude_session_read(session.pid, cx);
+                }
+            }
+            _ => {
+                let had_name = self
+                    .claude_session
+                    .as_ref()
+                    .is_some_and(|session| session.name.is_some());
+                self.claude_session = pid.map(|pid| ClaudeSession {
+                    pid,
+                    name: None,
+                    read_pending: true,
+                    _read: Self::schedule_claude_session_read(pid, cx),
+                });
+                if had_name {
+                    cx.emit(ItemEvent::UpdateTab);
+                }
+            }
+        }
+    }
+
+    fn schedule_claude_session_read(pid: u32, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(CLAUDE_SESSION_READ_DELAY)
+                .await;
+            let name = cx
+                .background_spawn(async move {
+                    read_claude_session_name(&claude_config_directory(), pid)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let Some(session) = this
+                    .claude_session
+                    .as_mut()
+                    .filter(|session| session.pid == pid)
+                else {
+                    return;
+                };
+                session.read_pending = false;
+                if session.name != name {
+                    session.name = name;
+                    cx.emit(ItemEvent::UpdateTab);
+                }
+            })
+            .ok();
+        })
+    }
+
     fn dynamic_tab_title(&self, cx: &App) -> String {
         let terminal = self.terminal().read(cx);
         if TerminalSettings::get_global(cx).tab_bar_position == TerminalTabBarPosition::Right
@@ -1649,10 +1766,17 @@ impl TerminalView {
         {
             let command = terminal.foreground_process_command_name();
             let title = compact_terminal_title(&terminal.title(false), command.as_deref());
-            if title == "claude"
-                && let Some(session_title) = claude_session_title(&terminal.breadcrumb_text)
-            {
-                return session_title.to_string();
+            if title == "claude" {
+                if let Some(name) = self
+                    .claude_session
+                    .as_ref()
+                    .and_then(|session| session.name.clone())
+                {
+                    return name;
+                }
+                if let Some(session_title) = claude_session_title(&terminal.breadcrumb_text) {
+                    return session_title.to_string();
+                }
             }
             title
         } else {
@@ -2461,6 +2585,28 @@ mod tests {
         ] {
             assert_eq!(compact_terminal_title(title, command), expected);
         }
+    }
+
+    #[test]
+    fn claude_session_names_come_from_the_process_record() {
+        let config_directory = tempfile::tempdir().expect("temporary directory");
+        let sessions = config_directory.path().join("sessions");
+        std::fs::create_dir_all(&sessions).expect("sessions directory");
+        std::fs::write(
+            sessions.join("41.json"),
+            r#"{"pid":41,"name":" test ","nameSource":"user"}"#,
+        )
+        .expect("session record");
+        std::fs::write(sessions.join("42.json"), r#"{"pid":42}"#).expect("session record");
+        std::fs::write(sessions.join("43.json"), r#"{"pid":43,"na"#).expect("session record");
+
+        assert_eq!(
+            read_claude_session_name(config_directory.path(), 41).as_deref(),
+            Some("test")
+        );
+        assert_eq!(read_claude_session_name(config_directory.path(), 42), None);
+        assert_eq!(read_claude_session_name(config_directory.path(), 43), None);
+        assert_eq!(read_claude_session_name(config_directory.path(), 44), None);
     }
 
     #[test]
